@@ -1,0 +1,71 @@
+﻿python.exe : test_byte_formatter (test_peerflow_dashboard.TestPeerFlowDashboard) ... ok
+At line:1 char:1
++ & .venv\Scripts\python.exe -m unittest discover tests -v > test_out.t ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (test_byte_forma...shboard) ... ok:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+test_dashboard_activity_log (test_peerflow_dashboard.TestPeerFlowDashboard) ... ok
+test_dashboard_kpis_and_peers (test_peerflow_dashboard.TestPeerFlowDashboard) ... ok
+test_dashboard_navigation_signals (test_peerflow_dashboard.TestPeerFlowDashboard) ... ok
+test_dashboard_shared_files (test_peerflow_dashboard.TestPeerFlowDashboard) ... ok
+test_dashboard_transfers (test_peerflow_dashboard.TestPeerFlowDashboard) ... ok
+test_dashboard_welcome_and_connection (test_peerflow_dashboard.TestPeerFlowDashboard) ... ok
+test_peerflow_main_window_dashboard_integration (test_peerflow_dashboard.TestPeerFlowDashboard) ... ok
+test_composer_empty_message_handling (test_peerflow_messages.TestPeerFlowMessagesPage)
+Verify sending an empty message does not emit. ... ok
+test_empty_states_rendering (test_peerflow_messages.TestPeerFlowMessagesPage)
+Verify the empty states are handled correctly when no peers or no selected peer. ... ok
+test_incoming_outgoing_message_bubbles (test_peerflow_messages.TestPeerFlowMessagesPage)
+Verify message bubbles are created correctly. ... ok
+test_messages_page_initialization (test_peerflow_messages.TestPeerFlowMessagesPage)
+Verify the two-column layout and components initialize. ... ok
+test_peer_list_and_selection (test_peerflow_messages.TestPeerFlowMessagesPage)
+Verify peers populate the list and selecting one opens the chat. ... ok
+test_connection_state_rendering (test_peerflow_network.TestPeerFlowNetworkPage)
+Verify updating connection state updates top header and empty states. ... ok
+test_network_page_initialization (test_peerflow_network.TestPeerFlowNetworkPage)
+Verify the page initializes components properly. ... ok
+test_peer_card_actions (test_peerflow_network.TestPeerFlowNetworkPage)
+Verify Message and Search buttons emit correct signals. ... ok
+test_search_filtering (test_peerflow_network.TestPeerFlowNetworkPage)
+Verify client-side search filtering. ... ok
+test_update_peers_rendering (test_peerflow_network.TestPeerFlowNetworkPage)
+Verify receiving peer updates populates the list and updates the KPI. ... ok
+test_update_transfers_and_shared_files (test_peerflow_network.TestPeerFlowNetworkPage)
+Verify updating KPIs via transfers data. ... ok
+test_client_side_filtering (test_peerflow_search.TestPeerFlowSearchExperience)
+Verify client-side switching between All, Files, and Folders. ... ok
+test_download_button_and_toast_banner (test_peerflow_search.TestPeerFlowSearchExperience)
+Verify clicking download on card emits signal, queues button, and shows toast with navigation. ... ok
+test_empty_results_state (test_peerflow_search.TestPeerFlowSearchExperience)
+Verify empty results state is shown when 0 items returned. ... ok
+test_file_type_resolver (test_peerflow_search.TestPeerFlowSearchExperience)
+Verify extension and directory type resolution. ... ok
+test_offline_error_state (test_peerflow_search.TestPeerFlowSearchExperience)
+Verify offline error state is displayed when offline or server returns error. ... ok
+test_peerflow_main_window_search_integration (test_peerflow_search.TestPeerFlowSearchExperience)
+Verify PeerFlowMainWindow wires SearchPage signals, dispatches downloads and updates dashboard. ... ok
+test_search_page_initial_state (test_peerflow_search.TestPeerFlowSearchExperience)
+Verify SearchPage defaults to initial state with search bar and prompts. ... ok
+test_search_results_rendering_and_duplicate_preservation (test_peerflow_search.TestPeerFlowSearchExperience)
+Verify results rendering creates cards and preserves duplicate files across distinct peers. ... ok
+test_search_triggered_by_button_and_enter (test_peerflow_search.TestPeerFlowSearchExperience)
+Verify search is triggered via Enter key or Search button. ... ok
+test_content_stack_pages (test_peerflow_shell.TestPeerFlowShell) ... ok
+test_main_window_shell_and_navigation (test_peerflow_shell.TestPeerFlowShell) ... ok
+test_sidebar_and_topbar (test_peerflow_shell.TestPeerFlowShell) ... ok
+test_startup_windows (test_peerflow_shell.TestPeerFlowShell) ... ok
+test_theme_and_stylesheet (test_peerflow_shell.TestPeerFlowShell) ... ok
+test_vector_svg_icons (test_peerflow_shell.TestPeerFlowShell) ... ok
+test_directory_transfer_progress_sync (test_peerflow_transfers.TestPeerFlowTransfersExperience)
+Verify directory downloads aggregation and completion updates. ... ok
+test_helpers_formatters_and_icons (test_peerflow_transfers.TestPeerFlowTransfersExperience)
+Verify speed, ETA and icon formatting utilities. ... ok
+test_peerflow_main_window_transfers_integration (test_peerflow_transfers.TestPeerFlowTransfersExperience)
+Verify PeerFlowMainWindow transfer slots, callbacks, and progress handling. ... DEBUG:root:PeerFlow: Pausing transfer 
+\mock\temp\bob\archive.zip
+DEBUG:root:PeerFlow: Cancelling transfer \mock\temp\bob\archive.zip
+ok
+test_restore_incomplete_transfers_on_startup (test_peerflow_transfers.TestPeerFlowTransfersExperience)
+Verify incomplete downloads found in TEMP folder are restored in PAUSED state. ... 
