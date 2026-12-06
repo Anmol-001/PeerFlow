@@ -11,6 +11,8 @@ from pathlib import Path
 from pprint import pformat
 from typing import Any
 
+import msgpack
+
 # PyQt5 Imports
 from PyQt5.QtCore import (
     QCoreApplication,
@@ -74,18 +76,26 @@ from utils.constants import (
     USER_SETTINGS_PATH,
 )
 from utils.exceptions import ExceptionCode, RequestException
-from utils.helpers import generate_transfer_progress, get_directory_size, get_files_in_dir, get_unique_filename
+from utils.helpers import (
+    generate_transfer_progress,
+    get_directory_size,
+    get_file_hash,
+    get_files_in_dir,
+    get_unique_filename,
+)
 from utils.socket_functions import get_self_ip, recvall, request_ip, request_uname, update_share_data
 from utils.types import (
     CompressionMethod,
     DirData,
     FileMetadata,
+    FileRequest,
     HeaderCode,
     ItemSearchResult,
     Message,
     ProgressBarData,
     TransferProgress,
     TransferStatus,
+    UpdateHashParams,
     UserSettings,
 )
 
@@ -154,11 +164,144 @@ class HeartbeatWorker(QObject):
             time.sleep(HEARTBEAT_TIMER)
 
 
+def resolve_shared_path(share_folder: str | Path, requested: str) -> Path:
+    """Resolves a path requested by a peer to a location inside the share folder.
+
+    Raises
+    ------
+    RequestException
+        With code BAD_REQUEST if the path points outside the share folder (e.g. "../" or an absolute path).
+    """
+    share_root = Path(share_folder).resolve()
+    target = (share_root / requested).resolve()
+    if target != share_root and share_root not in target.parents:
+        raise RequestException(f"Requested path {requested} is outside the share folder", ExceptionCode.BAD_REQUEST)
+    return target
+
+
+def send_peer_error(sock: socket.socket, exception: RequestException) -> None:
+    """Sends an ERROR response to a peer, in the format RequestFileWorker expects."""
+    exc_data = msgpack.packb(exception, default=RequestException.to_dict, use_bin_type=True)
+    header = f"{HeaderCode.ERROR.value}{len(exc_data):<{HEADER_MSG_LEN}}".encode(FMT)
+    sock.sendall(header + exc_data)
+
+
+class HandleFileRequestWorker(QRunnable):
+    """Sends a shared file to a peer that requested it, over a new connection to the port the peer opened."""
+
+    def __init__(
+        self,
+        filepath: Path,
+        share_root: Path,
+        requester: tuple[str, int],
+        request_hash: bool,
+        resume_offset: int,
+    ) -> None:
+        super().__init__()
+        self.filepath = filepath
+        self.share_root = share_root
+        self.requester = requester
+        self.request_hash = request_hash
+        self.resume_offset = resume_offset
+
+    def run(self) -> None:
+        global client_send_socket, server_socket_mutex
+
+        file_send_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            file_send_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            file_send_socket.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x10 | 0x08)
+            if hasattr(socket, "SO_PRIORITY"):
+                file_send_socket.setsockopt(socket.SOL_SOCKET, socket.SO_PRIORITY, 0x06)
+        except OSError:
+            pass
+
+        try:
+            file_send_socket.connect(self.requester)
+
+            file_hash = get_file_hash(str(self.filepath)) if self.request_hash else None
+            rel_path = self.filepath.relative_to(self.share_root).as_posix()
+            metadata: dict[str, Any] = {
+                "path": rel_path,
+                "size": self.filepath.stat().st_size,
+                "hash": file_hash,
+                "compression": CompressionMethod.NONE.value,
+            }
+            metadata_bytes = msgpack.packb(metadata)
+            header = f"{HeaderCode.DIRECT_TRANSFER.value}{len(metadata_bytes):<{HEADER_MSG_LEN}}".encode(FMT)
+
+            with self.filepath.open(mode="rb") as file_to_send:
+                file_send_socket.sendall(header + metadata_bytes)
+                # socket.sendfile uses os.sendfile where available and falls back to send() elsewhere
+                file_send_socket.sendfile(file_to_send, self.resume_offset)
+            logging.info(f"Sent {rel_path} to {self.requester[0]} (from offset {self.resume_offset})")
+
+            if file_hash:
+                # The server did not have this file's hash yet, so share it for future integrity checks
+                update_hash_params: UpdateHashParams = {"filepath": rel_path, "hash": file_hash}
+                update_hash_bytes = msgpack.packb(update_hash_params)
+                update_hash_header = f"{HeaderCode.UPDATE_HASH.value}{len(update_hash_bytes):<{HEADER_MSG_LEN}}"
+                server_socket_mutex.lock()
+                try:
+                    client_send_socket.sendall(update_hash_header.encode(FMT) + update_hash_bytes)
+                except OSError as e:
+                    # The file itself was delivered; only the server-side hash index is out of date
+                    logging.warning(f"Sent {rel_path}, but could not update its hash on the server: {e}")
+                finally:
+                    server_socket_mutex.unlock()
+        except Exception as e:
+            logging.exception(f"Failed to send {self.filepath} to {self.requester}: {e}")
+        finally:
+            file_send_socket.close()
+
+
 class ReceiveHandler(QObject):
     """Listens for incoming peer direct messages and file transfers."""
 
     message_received = pyqtSignal(dict)
     file_incoming = pyqtSignal(tuple)
+
+    def handle_file_request(self, sock: socket.socket, peer_ip: str, file_request: FileRequest) -> None:
+        """Validates a peer's file request, then acknowledges it and starts sending, or replies with an error."""
+        global user_settings, client_send_socket, server_socket_mutex
+
+        share_folder = user_settings.get("share_folder_path", "")
+        try:
+            if not share_folder:
+                raise RequestException("This peer has no share folder configured", ExceptionCode.NOT_FOUND)
+            requested = resolve_shared_path(share_folder, file_request["filepath"])
+            if requested.is_dir():
+                raise RequestException(
+                    f"{file_request['filepath']} is a directory, not a file", ExceptionCode.BAD_REQUEST
+                )
+            if not requested.is_file():
+                # Our index on the server is stale, so refresh it before rejecting
+                server_socket_mutex.lock()
+                try:
+                    update_share_data(Path(share_folder), client_send_socket)
+                except Exception as e:
+                    logging.error(f"Could not refresh share data on server: {e}")
+                finally:
+                    server_socket_mutex.unlock()
+                raise RequestException(
+                    f"Requested file {file_request['filepath']} is not available", ExceptionCode.NOT_FOUND
+                )
+        except RequestException as e:
+            logging.warning(f"Rejected file request from {peer_ip}: {e.msg}")
+            send_peer_error(sock, e)
+            return
+
+        # Acknowledge, then stream the file on a worker thread so the receive loop stays responsive
+        sock.sendall(HeaderCode.FILE_REQUEST.value.encode(FMT))
+        worker = HandleFileRequestWorker(
+            requested,
+            Path(share_folder).resolve(),
+            (peer_ip, int(file_request["port"])),
+            bool(file_request.get("request_hash")),
+            int(file_request.get("resume_offset") or 0),
+        )
+        QThreadPool.globalInstance().start(worker)
+        logging.debug(f"Serving {file_request['filepath']} to {peer_ip}")
 
     def run(self):
         import select
@@ -198,9 +341,18 @@ class ReceiveHandler(QObject):
                                 sock.close()
                                 continue
                             if header_type == HeaderCode.MESSAGE.value:
-                                length = int(sock.recv(HEADER_MSG_LEN).decode(FMT))
-                                msg_content = sock.recv(length).decode(FMT)
+                                length = int(recvall(sock, HEADER_MSG_LEN).decode(FMT))
+                                msg_content = recvall(sock, length).decode(FMT)
                                 self.message_received.emit({"sender": username, "content": msg_content})
+                            elif header_type == HeaderCode.FILE_REQUEST.value:
+                                length = int(recvall(sock, HEADER_MSG_LEN).decode(FMT))
+                                file_request: FileRequest = msgpack.unpackb(recvall(sock, length))
+                                self.handle_file_request(sock, peer_ip, file_request)
+                            else:
+                                raise RequestException(
+                                    f"Unsupported header [{header_type}] from {peer_ip}",
+                                    ExceptionCode.INVALID_HEADER,
+                                )
                         except Exception as e:
                             logging.error(f"Error handling peer socket: {e}")
                             if sock in connected_sockets:
@@ -270,10 +422,15 @@ class TransferSignals(QObject):
     receiving_new_file = pyqtSignal(tuple)
     resume_download = pyqtSignal(Path)
     start_download = pyqtSignal(dict)
+    # (temp_path, parent_dir or None, reason)
+    download_failed = pyqtSignal(tuple)
 
 
 class RequestFileWorker(QRunnable):
     """Requests and downloads file items from peer node over direct socket connection."""
+
+    # How long to wait for the sharing peer to connect back / send more data before giving up
+    PEER_TIMEOUT_SECONDS = 60
 
     def __init__(self, file_item: DirData, peer_ip: str, sender: str, parent_dir: Path | None) -> None:
         super().__init__()
@@ -282,29 +439,45 @@ class RequestFileWorker(QRunnable):
         self.sender = sender
         self.parent_dir = parent_dir
         self.signals = TransferSignals()
+        self.client_peer_socket: socket.socket | None = None
+
+    def _report_failure(self, temp_path: Path, reason: str) -> None:
+        """Marks the transfer as failed and tells the UI why, instead of leaving it stuck at 'Downloading'."""
+        global transfer_progress
+        logging.error(f"Download of {self.file_item.get('path')} from {self.sender} failed: {reason}")
+        progress = transfer_progress.setdefault(temp_path, {"progress": 0, "status": TransferStatus.FAILED})
+        progress["status"] = TransferStatus.FAILED
+        self.signals.download_failed.emit((temp_path, self.parent_dir, reason))
 
     def run(self) -> None:
         global transfer_progress, user_settings
         import hashlib
         import shutil
-        import msgpack
+
+        temp_path = TEMP_FOLDER_PATH / self.sender / self.file_item["path"]
+        file_recv_socket: socket.socket | None = None
+        sender_sock: socket.socket | None = None
 
         try:
             self.client_peer_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.client_peer_socket.settimeout(self.PEER_TIMEOUT_SECONDS)
             self.client_peer_socket.connect((self.peer_ip, CLIENT_RECV_PORT))
 
             file_recv_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             file_recv_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            file_recv_socket.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x10 | 0x08)
-            if hasattr(socket, "SO_PRIORITY"):
-                file_recv_socket.setsockopt(socket.SOL_SOCKET, socket.SO_PRIORITY, 0x06)
+            try:
+                file_recv_socket.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x10 | 0x08)
+                if hasattr(socket, "SO_PRIORITY"):
+                    file_recv_socket.setsockopt(socket.SOL_SOCKET, socket.SO_PRIORITY, 0x06)
+            except OSError:
+                pass
 
             file_recv_socket.bind(("", 0))
             file_recv_socket.listen()
+            file_recv_socket.settimeout(self.PEER_TIMEOUT_SECONDS)
             file_recv_port = file_recv_socket.getsockname()[1]
 
             offset = 0
-            temp_path = TEMP_FOLDER_PATH / self.sender / self.file_item["path"]
             if temp_path.exists():
                 offset = temp_path.stat().st_size
 
@@ -318,63 +491,82 @@ class RequestFileWorker(QRunnable):
             }
             file_req_bytes = msgpack.packb(file_request)
             file_req_header = f"{HeaderCode.FILE_REQUEST.value}{len(file_req_bytes):<{HEADER_MSG_LEN}}".encode(FMT)
-            self.client_peer_socket.send(file_req_header + file_req_bytes)
+            self.client_peer_socket.sendall(file_req_header + file_req_bytes)
             res_type = self.client_peer_socket.recv(HEADER_TYPE_LEN).decode(FMT)
 
-            if res_type == HeaderCode.FILE_REQUEST.value:
-                sender_sock, _ = file_recv_socket.accept()
-                sender_type = sender_sock.recv(HEADER_TYPE_LEN).decode(FMT)
-                if sender_type == HeaderCode.DIRECT_TRANSFER.value:
-                    file_header_len = int(sender_sock.recv(HEADER_MSG_LEN).decode(FMT))
-                    file_header: FileMetadata = msgpack.unpackb(sender_sock.recv(file_header_len))
-                    downloads_dir = user_settings.get("downloads_folder_path", str(Path.home() / "Downloads"))
-                    final_download_path = get_unique_filename(Path(downloads_dir) / file_header["path"])
+            if res_type == HeaderCode.ERROR.value:
+                res_len = int(recvall(self.client_peer_socket, HEADER_MSG_LEN).decode(FMT).strip())
+                err = msgpack.unpackb(
+                    recvall(self.client_peer_socket, res_len), object_hook=RequestException.from_dict, raw=False
+                )
+                self._report_failure(temp_path, getattr(err, "msg", str(err)))
+                return
+            if res_type != HeaderCode.FILE_REQUEST.value:
+                if not res_type:
+                    raise ConnectionError(f"{self.sender} closed the connection without sending the file")
+                raise ConnectionError(f"Unexpected response [{res_type}] from {self.sender}")
 
-                    temp_path.parent.mkdir(parents=True, exist_ok=True)
-                    with temp_path.open("ab") as file_to_write:
-                        byte_count = 0
-                        h = hashlib.sha1()
-                        if transfer_progress.get(temp_path) is None:
-                            transfer_progress[temp_path] = {}
-                        transfer_progress[temp_path]["status"] = TransferStatus.DOWNLOADING
-                        if offset == 0 and self.parent_dir is None:
-                            self.signals.receiving_new_file.emit((temp_path, file_header["size"], True))
+            sender_sock, _ = file_recv_socket.accept()
+            sender_sock.settimeout(self.PEER_TIMEOUT_SECONDS)
+            sender_type = recvall(sender_sock, HEADER_TYPE_LEN).decode(FMT)
+            if sender_type != HeaderCode.DIRECT_TRANSFER.value:
+                raise ConnectionError(f"Unexpected transfer header [{sender_type}] from {self.sender}")
 
-                        while True:
-                            if transfer_progress[temp_path].get("status") == TransferStatus.PAUSED:
-                                file_recv_socket.close()
-                                return
-                            file_bytes = sender_sock.recv(FILE_BUFFER_LEN)
-                            if not offset and not is_tiny_file:
-                                h.update(file_bytes)
-                            num_bytes = len(file_bytes)
-                            byte_count += num_bytes
-                            transfer_progress[temp_path]["progress"] = byte_count + offset
-                            file_to_write.write(file_bytes)
-                            if self.parent_dir is None:
-                                self.signals.file_progress_update.emit(temp_path)
-                            else:
-                                self.signals.dir_progress_update.emit((self.parent_dir, num_bytes))
-                            if num_bytes == 0:
-                                break
+            file_header_len = int(recvall(sender_sock, HEADER_MSG_LEN).decode(FMT))
+            file_header: FileMetadata = msgpack.unpackb(recvall(sender_sock, file_header_len))
+            expected_size = int(file_header["size"])
+            downloads_dir = user_settings.get("downloads_folder_path", str(Path.home() / "Downloads"))
+            final_download_path = get_unique_filename(Path(downloads_dir) / file_header["path"])
 
-                        final_download_path.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.move(temp_path, final_download_path)
-                        transfer_progress[temp_path]["status"] = TransferStatus.COMPLETED
-                        self.signals.file_download_complete.emit(temp_path)
-                        if temp_path in transfer_progress:
-                            del transfer_progress[temp_path]
-            elif res_type == HeaderCode.ERROR.value:
-                res_len = int(self.client_peer_socket.recv(HEADER_MSG_LEN).decode(FMT).strip())
-                err = msgpack.unpackb(self.client_peer_socket.recv(res_len), object_hook=RequestException.from_dict, raw=False)
-                logging.error(f"Download error from peer: {err}")
+            temp_path.parent.mkdir(parents=True, exist_ok=True)
+            with temp_path.open("ab") as file_to_write:
+                byte_count = 0
+                h = hashlib.sha1()
+                if transfer_progress.get(temp_path) is None:
+                    transfer_progress[temp_path] = {}
+                transfer_progress[temp_path]["status"] = TransferStatus.DOWNLOADING
+                if offset == 0 and self.parent_dir is None:
+                    self.signals.receiving_new_file.emit((temp_path, expected_size, True))
+
+                while True:
+                    if transfer_progress[temp_path].get("status") == TransferStatus.PAUSED:
+                        return
+                    file_bytes = sender_sock.recv(FILE_BUFFER_LEN)
+                    if not offset and not is_tiny_file:
+                        h.update(file_bytes)
+                    num_bytes = len(file_bytes)
+                    byte_count += num_bytes
+                    transfer_progress[temp_path]["progress"] = byte_count + offset
+                    file_to_write.write(file_bytes)
+                    if self.parent_dir is None:
+                        self.signals.file_progress_update.emit(temp_path)
+                    else:
+                        self.signals.dir_progress_update.emit((self.parent_dir, num_bytes))
+                    if num_bytes == 0:
+                        break
+
+            # The sender closes the connection when it is done; make sure it was not cut off early.
+            # The partial file stays in the temp folder so Retry resumes from where it stopped.
+            if byte_count + offset < expected_size:
+                raise ConnectionError(
+                    f"Transfer interrupted after {byte_count + offset} of {expected_size} bytes"
+                )
+
+            final_download_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(temp_path, final_download_path)
+            transfer_progress[temp_path]["status"] = TransferStatus.COMPLETED
+            self.signals.file_download_complete.emit(temp_path)
+            if temp_path in transfer_progress:
+                del transfer_progress[temp_path]
         except Exception as e:
-            logging.error(f"Download failed: {e}")
+            self._report_failure(temp_path, str(e) or e.__class__.__name__)
         finally:
-            try:
-                self.client_peer_socket.close()
-            except Exception:
-                pass
+            for sock in (sender_sock, file_recv_socket, self.client_peer_socket):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
 
 
 class Ui_PeerFlowMainWindow(QWidget):
@@ -390,9 +582,13 @@ class Ui_PeerFlowMainWindow(QWidget):
     }
 
     def __init__(self, MainWindow: QMainWindow):
+        global user_settings
         super().__init__()
         self.MainWindow = MainWindow
         self.user_settings: UserSettings = MainWindow.user_settings
+        # Share the same dict with the background workers, which read the module-level settings
+        # (download folder, share folder). on_settings_saved updates it in place, so changes carry over.
+        user_settings = self.user_settings
         self.is_connected = False
         self.heartbeat_thread = None
         self.receive_thread = None
@@ -542,7 +738,8 @@ class Ui_PeerFlowMainWindow(QWidget):
 
         for item in selected_file_items:
             path_key = TEMP_FOLDER_PATH / selected_uname / item.get("path", "")
-            if path_key in transfer_progress:
+            # Skip items already in progress, but let a failed download be requested again
+            if path_key in transfer_progress and transfer_progress[path_key].get("status") != TransferStatus.FAILED:
                 continue
 
             server_socket_mutex.lock()
@@ -580,6 +777,7 @@ class Ui_PeerFlowMainWindow(QWidget):
                 worker.signals.receiving_new_file.connect(self.on_file_progress_started)
                 worker.signals.file_progress_update.connect(self.on_file_progress_updated)
                 worker.signals.file_download_complete.connect(self.on_file_download_finished)
+                worker.signals.download_failed.connect(self.on_download_failed)
                 pool.start(worker)
             else:
                 files_to_request = []
@@ -609,6 +807,7 @@ class Ui_PeerFlowMainWindow(QWidget):
                     }
                     worker = RequestFileWorker(f, peer_ip, selected_uname, dir_path)
                     worker.signals.dir_progress_update.connect(self.on_dir_progress_updated)
+                    worker.signals.download_failed.connect(self.on_download_failed)
                     pool.start(worker)
 
     def on_file_progress_started(self, data: tuple):
@@ -654,6 +853,28 @@ class Ui_PeerFlowMainWindow(QWidget):
             final_path=str(Path(downloads_dir)),
         )
         self.page_dashboard.add_activity_event("transfer", "Download completed", path.name)
+        self.page_dashboard.update_transfers_data(transfer_progress, dir_progress)
+        self.page_network.update_transfers_data(transfer_progress, dir_progress)
+
+    def on_download_failed(self, data: tuple):
+        """Called when a file download fails, so its card shows Failed (with Retry) instead of hanging."""
+        temp_path, parent_dir, reason = data
+        if parent_dir is None:
+            card_path = temp_path
+            current = transfer_progress.get(temp_path, {}).get("progress", 0)
+        else:
+            card_path = parent_dir
+            current = 0
+            if parent_dir in dir_progress:
+                dir_progress[parent_dir]["status"] = TransferStatus.FAILED
+                current = dir_progress[parent_dir].get("current", 0)
+        self.page_transfers.add_or_update_transfer(
+            path=card_path,
+            current_bytes=current,
+            status=TransferStatus.FAILED,
+            error_message=reason,
+        )
+        self.page_dashboard.add_activity_event("transfer", "Download failed", f"{Path(card_path).name}: {reason}")
         self.page_dashboard.update_transfers_data(transfer_progress, dir_progress)
         self.page_network.update_transfers_data(transfer_progress, dir_progress)
 
@@ -769,12 +990,13 @@ class Ui_PeerFlowMainWindow(QWidget):
             worker.signals.receiving_new_file.connect(self.on_file_progress_started)
             worker.signals.file_progress_update.connect(self.on_file_progress_updated)
             worker.signals.file_download_complete.connect(self.on_file_download_finished)
+            worker.signals.download_failed.connect(self.on_download_failed)
             pool.start(worker)
         elif path_obj.is_dir() or path_obj in dir_progress:
             paused_items: list[DirData] = []
             for (pathname, progress) in transfer_progress.items():
                 if path_obj in pathname.parents:
-                    if progress.get("status") == TransferStatus.PAUSED:
+                    if progress.get("status") in (TransferStatus.PAUSED, TransferStatus.FAILED):
                         progress["status"] = TransferStatus.DOWNLOADING
                         try:
                             rel_f = str(pathname.relative_to(TEMP_FOLDER_PATH / peer_name))
@@ -795,6 +1017,7 @@ class Ui_PeerFlowMainWindow(QWidget):
             for file in paused_items:
                 worker = RequestFileWorker(file, peer_ip, peer_name, path_obj)
                 worker.signals.dir_progress_update.connect(self.on_dir_progress_updated)
+                worker.signals.download_failed.connect(self.on_download_failed)
                 pool.start(worker)
 
         self.page_transfers.add_or_update_transfer(
@@ -949,19 +1172,16 @@ class Ui_PeerFlowMainWindow(QWidget):
             return
             
         try:
-            import socket
-            from utils.socket_functions import FMT, HeaderCode, HEADER_MSG_LEN, CLIENT_RECV_PORT
-            
-            client_peer_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            client_peer_socket.connect((peer_ip, CLIENT_RECV_PORT))
-            
+            # FMT, HeaderCode, HEADER_MSG_LEN and CLIENT_RECV_PORT come from the module-level imports
+            # (utils.constants / utils.types); importing them from utils.socket_functions raised ImportError.
             msg_bytes = content.encode(FMT)
             header = f"{HeaderCode.MESSAGE.value}{len(msg_bytes):<{HEADER_MSG_LEN}}".encode(FMT)
-            client_peer_socket.send(header + msg_bytes)
-            
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client_peer_socket:
+                client_peer_socket.connect((peer_ip, CLIENT_RECV_PORT))
+                client_peer_socket.sendall(header + msg_bytes)
+
             # Locally store and render the outgoing message
             self.page_messages.add_message(peer_username, self_uname, content)
-            
         except Exception as e:
             logging.error(f"Failed to send message to {peer_username}: {e}")
 
