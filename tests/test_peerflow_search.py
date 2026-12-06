@@ -272,7 +272,10 @@ class TestPeerFlowSearchExperience(unittest.TestCase):
         self.assertEqual(len(nav_targets), 1)
         self.assertEqual(nav_targets[0], "transfers")
 
-    def test_peerflow_main_window_search_integration(self):
+    # Without this, a real receive QThread starts and Qt aborts ("QThread: Destroyed while thread is still
+    # running") when the window is garbage-collected during a later test.
+    @patch("ui.PeerFlowMainWindow.Ui_PeerFlowMainWindow._init_network")
+    def test_peerflow_main_window_search_integration(self, mock_init_network):
         """Verify PeerFlowMainWindow wires SearchPage signals, dispatches downloads and updates dashboard."""
         win = QMainWindow()
         win.user_settings = {
