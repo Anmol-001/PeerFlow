@@ -81,6 +81,26 @@ class TestPeerFlowMessagesPage(unittest.TestCase):
         self.assertFalse(self.page.composer_input.isEnabled())
         self.assertFalse(self.page.btn_send.isEnabled())
 
+    def test_open_chat_survives_peer_list_refresh(self):
+        """The heartbeat refreshes the peer list every few seconds; the open conversation must stay open."""
+        self.page.update_peers({"alice": True, "bob": True})
+        self.page.peer_list.setCurrentItem(self.page.peer_list.item(1))
+        self.assertEqual(self.page.active_peer, "bob")
+
+        # Heartbeat refresh: bob goes offline, a new peer appears
+        self.page.update_peers({"alice": True, "bob": False, "carol": True})
+
+        self.assertEqual(self.page.active_peer, "bob")
+        self.assertEqual(self.page.peer_list.currentItem().data(Qt.UserRole), "bob")
+        self.assertFalse(self.page.chat_header.isHidden())
+        self.assertTrue(self.page.empty_box.isHidden())
+        self.assertEqual(self.page.active_status.text(), "● Offline")
+
+        # If the open peer disappears from the list entirely, fall back to the empty state
+        self.page.update_peers({"alice": True})
+        self.assertIsNone(self.page.active_peer)
+        self.assertFalse(self.page.empty_box.isHidden())
+
     def test_incoming_outgoing_message_bubbles(self):
         """Verify message bubbles are created correctly."""
         self.page.update_peers({"charlie": True})

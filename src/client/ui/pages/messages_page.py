@@ -436,7 +436,11 @@ class MessagesPage(BasePage):
         
         # Save current selection
         selected = self.active_peer
-        
+        restore_item = None
+
+        # Rebuilding the list must not count as the user changing conversation: clear() would otherwise fire
+        # currentItemChanged(None) and close the open chat on every heartbeat (every few seconds).
+        self.peer_list.blockSignals(True)
         self.peer_list.clear()
         
         for uname, is_online in peers.items():
@@ -451,8 +455,15 @@ class MessagesPage(BasePage):
             item.setData(Qt.UserRole, uname)
             
             if uname == selected:
-                item.setSelected(True)
-                
+                restore_item = item
+
+        if restore_item is not None:
+            self.peer_list.setCurrentItem(restore_item)
+        else:
+            # The selected peer is no longer listed
+            self.active_peer = None
+        self.peer_list.blockSignals(False)
+
         self._update_visibility()
         if self.active_peer:
             self._update_header_status()
